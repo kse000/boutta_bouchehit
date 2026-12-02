@@ -119,10 +119,34 @@
       line-height: 1.45;
     }
 
+    .map-viewport {
+      position: relative;
+      display: flex;
+      overflow: hidden;
+      flex: 1;
+    }
+
     #viewDiv {
       width: 100%;
       min-height: 340px;
       flex: 1;
+    }
+
+    .map-tools {
+      margin: 0 14px 8px;
+    }
+
+    .map-tools button:disabled {
+      cursor: wait;
+      opacity: 0.55;
+    }
+
+    .fisheye-lens {
+      position: absolute;
+      z-index: 1;
+      pointer-events: none;
+      border-radius: 50%;
+      box-shadow: 0 0 0 2px #173b5e, 0 0 0 3px #ffffff;
     }
 
     /* Keep the legend next to the pie when both fit, then wrap it below. */
@@ -304,7 +328,14 @@
         <h2>Interactive map</h2>
         <p>Click a shaded region to select a wilaya.</p>
       </div>
-      <div id="viewDiv"></div>
+      <div class="chart-switcher map-tools">
+        <button id="fisheyeToggle" type="button" aria-pressed="false" disabled
+          title="Agrandit la zone autour du pointeur. Sur écran tactile, touchez la carte.">Œil de poisson</button>
+      </div>
+      <div class="map-viewport">
+        <div id="viewDiv"></div>
+        <canvas id="fisheyeLens" class="fisheye-lens" aria-hidden="true" hidden></canvas>
+      </div>
       <p class="selection-info" aria-live="polite">Selected wilaya: none</p>
     </section>
 
@@ -557,12 +588,145 @@
       layer.addMany([...boundaryByWilaya.values()]);
     }
 
+    function createFisheyeSamples(radius) {
+      const diameter = radius * 2;
+      const samples = [];
+      const distortion = 2;
+      for (let y = 0; y < diameter; y++) {
+        for (let x = 0; x < diameter; x++) {
+          const dx = x - radius;
+          const dy = y - radius;
+          const distance = Math.hypot(dx, dy) / radius;
+          if (distance >= 1) {
+            continue;
+          }
+          // Inverse radial mapping keeps the edge fixed and magnifies the center.
+          const scale = 1 / (1 + distortion * (1 - distance));
+          samples.push({
+            index: y * diameter + x,
+            x: Math.round(dx * scale),
+            y: Math.round(dy * scale)
+          });
+        }
+      }
+      return samples;
+    }
+
+    function setupFisheye(view, watch) {
+      const button = document.getElementById("fisheyeToggle");
+      const lens = document.getElementById("fisheyeLens");
+      const viewport = lens.parentElement;
+      const context = lens.getContext("2d");
+      let enabled = false;
+      let focus = null;
+      let screenshot = null;
+      let captureRevision = 0;
+      let framePending = false;
+      let radius = 0;
+      let samples;
+      let image;
+      let pixels;
+
+      function drawLens() {
+        framePending = false;
+        if (!screenshot || !focus) {
+          lens.hidden = true;
+          return;
+        }
+
+        const { width, height, source } = screenshot;
+        const nextRadius = Math.min(120, Math.floor(Math.min(width, height) / 3));
+        if (radius !== nextRadius) {
+          radius = nextRadius;
+          lens.width = lens.height = radius * 2;
+          samples = createFisheyeSamples(radius);
+          image = context.createImageData(lens.width, lens.height);
+          pixels = new Uint32Array(image.data.buffer);
+        }
+
+        const x = Math.max(0, Math.min(width - 1, Math.round(focus.x)));
+        const y = Math.max(0, Math.min(height - 1, Math.round(focus.y)));
+        pixels.fill(0);
+        for (const sample of samples) {
+          const sx = x + sample.x;
+          const sy = y + sample.y;
+          if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+            pixels[sample.index] = source[sy * width + sx];
+          }
+        }
+        context.putImageData(image, 0, 0);
+        lens.style.left = `${x - radius}px`;
+        lens.style.top = `${y - radius}px`;
+        lens.hidden = false;
+      }
+
+      function scheduleDraw() {
+        if (!framePending) {
+          framePending = true;
+          requestAnimationFrame(drawLens);
+        }
+      }
+
+      async function refreshScreenshot() {
+        const revision = ++captureRevision;
+        screenshot = null;
+        lens.hidden = true;
+        if (!enabled || !view.stationary || view.updating || view.width < 3 || view.height < 3) {
+          return;
+        }
+
+        try {
+          const { data } = await view.takeScreenshot({ width: view.width, height: view.height });
+          if (revision !== captureRevision) {
+            return;
+          }
+          screenshot = {
+            width: data.width,
+            height: data.height,
+            source: new Uint32Array(data.data.buffer, data.data.byteOffset, data.width * data.height)
+          };
+          scheduleDraw();
+        } catch (error) {
+          if (revision === captureRevision) {
+            console.error("Could not capture the map for the fisheye lens.", error);
+          }
+        }
+      }
+
+      function moveLens(event) {
+        if (!enabled) {
+          return;
+        }
+        const bounds = viewport.getBoundingClientRect();
+        focus = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+        scheduleDraw();
+      }
+
+      viewport.addEventListener("pointermove", moveLens);
+      viewport.addEventListener("pointerdown", moveLens);
+      viewport.addEventListener("pointerleave", event => {
+        if (event.pointerType !== "touch") {
+          focus = null;
+          lens.hidden = true;
+        }
+      });
+      button.addEventListener("click", () => {
+        enabled = !enabled;
+        button.setAttribute("aria-pressed", enabled);
+        focus = enabled ? { x: view.width / 2, y: view.height / 2 } : null;
+        refreshScreenshot();
+      });
+      watch(() => [view.stationary, view.updating, view.width, view.height], refreshScreenshot);
+      button.disabled = false;
+    }
+
     async function createMap() {
-      const [EsriMap, MapView, GraphicsLayer, Graphic] = await window.$arcgis.import([
+      const [EsriMap, MapView, GraphicsLayer, Graphic, reactiveUtils] = await window.$arcgis.import([
         "@arcgis/core/Map.js",
         "@arcgis/core/views/MapView.js",
         "@arcgis/core/layers/GraphicsLayer.js",
-        "@arcgis/core/Graphic.js"
+        "@arcgis/core/Graphic.js",
+        "@arcgis/core/core/reactiveUtils.js"
       ]);
 
       const boundaryLayer = new GraphicsLayer({ title: "Wilaya boundaries" });
@@ -577,6 +741,7 @@
       const map = new EsriMap({ basemap: "streets-vector", layers: [boundaryLayer] });
       const view = new MapView({ container: "viewDiv", map, extent: initialExtent });
       await view.when();
+      setupFisheye(view, reactiveUtils.watch);
       view.on("click", async event => {
         const hit = await view.hitTest(event, { include: boundaryLayer });
         const feature = hit.results.find(result => result.type === "graphic");
@@ -587,7 +752,7 @@
       return view;
     }
 
-    const chartButtons = document.querySelectorAll(".chart-switcher button");
+    const chartButtons = document.querySelectorAll(".chart-switcher button[aria-controls]");
     for (const button of chartButtons) {
       button.addEventListener("click", () => {
         for (const option of chartButtons) {
